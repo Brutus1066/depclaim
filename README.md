@@ -1,5 +1,7 @@
 # depclaim
 
+[![RepoShine 96/100](https://img.shields.io/badge/RepoShine-96%2F100-0b6e7a)](https://kindware.dev/reposhine/?repo=Brutus1066/depclaim)
+
 Which of your dependency names could someone else claim on npm, PyPI, RubyGems or Packagist?
 
 ![depclaim finding four claimable names in a project](https://raw.githubusercontent.com/Brutus1066/depclaim/main/docs/depclaim.png)
