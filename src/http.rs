@@ -4,7 +4,6 @@
 use std::io::Read;
 use std::time::Duration;
 
-/// Big single-page apps ship bundles of 10 MB and more.
 pub const MAX_BODY: u64 = 32 * 1024 * 1024;
 
 #[derive(Clone, Debug, Default)]
@@ -15,18 +14,12 @@ pub struct Reply {
     pub retry_after: Option<u64>,
     /// Where a redirect points.
     pub location: Option<String>,
-    pub content_type: Option<String>,
 }
 
 /// Lets tests answer in the network's place.
 pub trait Web: Sync {
-    fn get(&self, url: &str, headers: &[(&str, &str)]) -> Result<Reply, String>;
     /// Reads at most `limit` bytes of the answer.
-    fn get_some(&self, url: &str, headers: &[(&str, &str)], limit: u64) -> Result<Reply, String> {
-        let _ = limit;
-        self.get(url, headers)
-    }
-    fn post(&self, url: &str, content_type: &str, body: &str) -> Result<Reply, String>;
+    fn get(&self, url: &str, headers: &[(&str, &str)], limit: u64) -> Result<Reply, String>;
 }
 
 pub struct Https {
@@ -34,24 +27,16 @@ pub struct Https {
 }
 
 impl Https {
-    /// `plain` allows `http://`: for the sites you watch, which you chose, and
-    /// for a webhook on this computer. Alerts are checked separately.
-    pub fn new(timeout: Duration, plain: bool) -> Self {
+    pub fn new(timeout: Duration) -> Self {
         let config = ureq::Agent::config_builder()
-            .https_only(!plain)
+            .https_only(true)
             .max_redirects(0)
             .http_status_as_error(false)
             .timeout_connect(Some(Duration::from_secs(20)))
             .timeout_global(Some(timeout))
-            .user_agent(concat!(
-                "depclaim/",
-                env!("CARGO_PKG_VERSION"),
-                " (+https://github.com/Brutus1066/depclaim)"
-            ))
+            .user_agent(concat!("depclaim/", env!("CARGO_PKG_VERSION"), " (+https://github.com/Brutus1066/depclaim)"))
             .build();
-        Self {
-            agent: config.into(),
-        }
+        Self { agent: config.into() }
     }
 }
 
@@ -63,59 +48,19 @@ fn reply(response: ureq::http::Response<ureq::Body>, limit: u64) -> Result<Reply
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.trim().parse::<f64>().ok())
         .map(|seconds| seconds.ceil().clamp(0.0, 86400.0) as u64);
-    let header = |name: &str| {
-        response
-            .headers()
-            .get(name)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string)
-    };
-    let location = header("location");
-    let content_type = header("content-type");
+    let location = response.headers().get("location").and_then(|v| v.to_str().ok()).map(str::to_string);
     let mut body = Vec::new();
-    response
-        .into_body()
-        .into_reader()
-        .take(limit)
-        .read_to_end(&mut body)
-        .map_err(|e| format!("the answer was cut off: {e}"))?;
-    Ok(Reply {
-        status,
-        body,
-        retry_after,
-        location,
-        content_type,
-    })
+    response.into_body().into_reader().take(limit).read_to_end(&mut body).map_err(|e| format!("the answer was cut off: {e}"))?;
+    Ok(Reply { status, body, retry_after, location })
 }
 
 impl Web for Https {
-    fn get(&self, url: &str, headers: &[(&str, &str)]) -> Result<Reply, String> {
-        self.get_some(url, headers, MAX_BODY)
-    }
-
-    fn get_some(&self, url: &str, headers: &[(&str, &str)], limit: u64) -> Result<Reply, String> {
-        let mut request = self.agent.get(url);
-        for (name, value) in headers {
-            request = request.header(*name, *value);
-        }
-        reply(
-            request.call().map_err(connection_error)?,
-            limit.min(MAX_BODY),
-        )
-    }
-
-    fn post(&self, url: &str, content_type: &str, body: &str) -> Result<Reply, String> {
-        let response = self
-            .agent
-            .post(url)
-            .header("Content-Type", content_type)
-            .send(body)
-            .map_err(connection_error)?;
-        reply(response, MAX_BODY)
+    fn get(&self, url: &str, headers: &[(&str, &str)], limit: u64) -> Result<Reply, String> {
+        let request = headers.iter().fold(self.agent.get(url), |r, (name, value)| r.header(*name, *value));
+        reply(request.call().map_err(connection_error)?, limit)
     }
 }
 
-/// Never includes the address, which may be a secret webhook.
 fn connection_error(error: ureq::Error) -> String {
     match error {
         ureq::Error::Timeout(_) => "it took too long to answer".into(),
@@ -130,17 +75,11 @@ const MAX_RETRY_AFTER: u64 = 30;
 const MAX_WAIT: Duration = Duration::from_secs(60);
 
 /// Asks again after each wait when the service is busy: no connection, a
-/// gateway error, or a request to slow down. Only for reads.
-pub fn get_patiently(
-    web: &dyn Web,
-    url: &str,
-    headers: &[(&str, &str)],
-    limit: u64,
-    waits: &[Duration],
-) -> Result<Reply, String> {
+/// gateway error, or a request to slow down.
+pub fn get_patiently(web: &dyn Web, url: &str, headers: &[(&str, &str)], limit: u64, waits: &[Duration]) -> Result<Reply, String> {
     let mut waits = waits.iter();
     loop {
-        let result = web.get_some(url, headers, limit);
+        let result = web.get(url, headers, limit);
         // A rate limit is worth waiting for only when it ends soon.
         let busy = match &result {
             Err(_) => Some(Duration::ZERO),
@@ -167,65 +106,32 @@ pub mod fake {
     #[derive(Default)]
     pub struct Fake {
         /// (start of the URL, answer), used in order; each is used once.
-        pub answers: Mutex<Vec<(String, Result<Reply, String>)>>,
+        answers: Mutex<Vec<(String, Result<Reply, String>)>>,
         pub asked: Mutex<Vec<String>>,
-        pub posted: Mutex<Vec<(String, String)>>,
-        /// Headers sent with each GET, as "name: value".
-        pub headers: Mutex<Vec<(String, Vec<String>)>>,
     }
 
     impl Fake {
+        pub fn reply(&self, url_start: &str, reply: Reply) {
+            self.answers.lock().unwrap().push((url_start.into(), Ok(reply)));
+        }
+
         pub fn answer(&self, url_start: &str, status: u16, body: &str) {
-            let reply = Reply {
-                status,
-                body: body.as_bytes().to_vec(),
-                ..Reply::default()
-            };
-            self.answers
-                .lock()
-                .unwrap()
-                .push((url_start.into(), Ok(reply)));
+            self.reply(url_start, Reply { status, body: body.into(), ..Reply::default() });
         }
 
         pub fn fail(&self, url_start: &str) {
-            self.answers
-                .lock()
-                .unwrap()
-                .push((url_start.into(), Err("could not connect".into())));
+            self.answers.lock().unwrap().push((url_start.into(), Err("could not connect".into())));
         }
+    }
 
-        pub fn redirect(&self, url_start: &str, to: &str) {
-            let reply = Reply {
-                status: 302,
-                location: Some(to.into()),
-                ..Reply::default()
-            };
-            self.answers
-                .lock()
-                .unwrap()
-                .push((url_start.into(), Ok(reply)));
-        }
-
-        fn take(&self, url: &str) -> Result<Reply, String> {
+    impl Web for Fake {
+        fn get(&self, url: &str, _: &[(&str, &str)], _: u64) -> Result<Reply, String> {
+            self.asked.lock().unwrap().push(url.into());
             let mut answers = self.answers.lock().unwrap();
             match answers.iter().position(|(start, _)| url.starts_with(start)) {
                 Some(index) => answers.remove(index).1,
                 None => Err(format!("no answer for {url}")),
             }
-        }
-    }
-
-    impl Web for Fake {
-        fn get(&self, url: &str, headers: &[(&str, &str)]) -> Result<Reply, String> {
-            self.asked.lock().unwrap().push(url.into());
-            let sent = headers.iter().map(|(n, v)| format!("{n}: {v}")).collect();
-            self.headers.lock().unwrap().push((url.into(), sent));
-            self.take(url)
-        }
-
-        fn post(&self, url: &str, _: &str, body: &str) -> Result<Reply, String> {
-            self.posted.lock().unwrap().push((url.into(), body.into()));
-            self.take(url)
         }
     }
 }
@@ -242,24 +148,20 @@ mod tests {
         web.fail("https://slow.example/");
         web.answer("https://slow.example/", 200, "[]");
         let waits = [Duration::ZERO; 2];
-        let reply =
-            get_patiently(&web, "https://slow.example/?q=x", &[], MAX_BODY, &waits).unwrap();
+        let reply = get_patiently(&web, "https://slow.example/?q=x", &[], MAX_BODY, &waits).unwrap();
         assert_eq!(reply.status, 200);
 
         web.answer("https://slow.example/", 502, "");
         web.answer("https://slow.example/", 503, "");
         web.answer("https://slow.example/", 504, "");
-        let reply =
-            get_patiently(&web, "https://slow.example/?q=x", &[], MAX_BODY, &waits).unwrap();
+        let reply = get_patiently(&web, "https://slow.example/?q=x", &[], MAX_BODY, &waits).unwrap();
         assert_eq!(reply.status, 504);
 
         web.answer("https://slow.example/", 404, "");
-        let reply =
-            get_patiently(&web, "https://slow.example/?q=x", &[], MAX_BODY, &waits).unwrap();
+        let reply = get_patiently(&web, "https://slow.example/?q=x", &[], MAX_BODY, &waits).unwrap();
         assert_eq!(reply.status, 404, "a plain refusal is not retried");
         web.answer("https://slow.example/", 429, "");
-        let reply =
-            get_patiently(&web, "https://slow.example/?q=x", &[], MAX_BODY, &waits).unwrap();
+        let reply = get_patiently(&web, "https://slow.example/?q=x", &[], MAX_BODY, &waits).unwrap();
         assert_eq!(reply.status, 429, "an hourly limit is not waited for");
         assert_eq!(web.asked.lock().unwrap().len(), 8);
     }

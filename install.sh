@@ -1,5 +1,5 @@
 #!/bin/sh
-# Installs the newest depclaim for Linux, so that it runs from any terminal.
+# Installs the newest depclaim for Linux or macOS, so that it runs from any terminal.
 #   curl -fsSL https://raw.githubusercontent.com/Brutus1066/depclaim/main/install.sh | sh
 # It goes to ~/.local/bin, or to the folder in DEPCLAIM_DIR. Run it again to update.
 set -eu
@@ -9,7 +9,11 @@ dir=${DEPCLAIM_DIR:-$HOME/.local/bin}
 
 fail() { echo "error: $*" >&2; exit 1; }
 
-[ "$(uname -s)" = Linux ] || fail "this installer is for Linux. Elsewhere: cargo install depclaim --locked"
+case $(uname -s) in
+  Linux) system=linux ;;
+  Darwin) system=macos ;;
+  *) fail "this installer is for Linux and macOS. Elsewhere: cargo install depclaim --locked" ;;
+esac
 case $(uname -m) in
   x86_64 | amd64) arch=x64 ;;
   aarch64 | arm64) arch=arm64 ;;
@@ -28,7 +32,7 @@ fi
 tag=${latest##*/}
 case $tag in v[0-9]*) ;; *) fail "could not find the newest release" ;; esac
 
-file="depclaim-$tag-linux-$arch.tar.gz"
+file="depclaim-$tag-$system-$arch.tar.gz"
 base="https://github.com/$repo/releases/download/$tag"
 temp=$(mktemp -d)
 trap 'rm -rf "$temp"' EXIT
@@ -48,11 +52,11 @@ fi
 
 tar xzf "$temp/$file" -C "$temp"
 mkdir -p "$dir"
-install -m 755 "$temp/depclaim-$tag-linux-$arch/depclaim" "$dir/depclaim"
+install -m 755 "$temp/depclaim-$tag-$system-$arch/depclaim" "$dir/depclaim"
 
 echo "Installed $("$dir/depclaim" --version) in $dir"
 case ":$PATH:" in
-  *":$dir:"*) echo "Try: depclaim ." ;;
+  *":$dir:"*) echo "Try: depclaim --help" ;;
   *) echo "Add it to your PATH, then open a new terminal:"
      echo "  echo 'export PATH=\"$dir:\$PATH\"' >> ~/.profile" ;;
 esac
